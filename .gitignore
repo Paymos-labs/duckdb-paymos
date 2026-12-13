@@ -1,0 +1,14 @@
+build
+.ci
+.idea
+cmake-build-debug
+compile_commands.json
+duckdb_unittest_tempdir/
+.DS_Store
+testext
+test_paymos_core
+test_paymos_core.exe
+*.o
+*.obj
+test/python/__pycache__/
+.Rhistory

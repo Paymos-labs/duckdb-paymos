@@ -1,0 +1,26 @@
+name: Core C++17 Conformance Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  core-cpp17:
+    name: Pure C++17 core & 20/20 contract conformance (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile and run C++17 unit tests with ASan and UBSan
+        run: |
+          g++ -std=c++17 -O2 -g \
+            -Wall -Wextra -Werror -Wpedantic -Wconversion \
+            -fsanitize=address,undefined \
+            -fno-omit-frame-pointer \
+            -I src/include \
+            src/paymos_core.cpp \
+            tests/test_paymos_core.cpp \
+            -o build_test_paymos_core
+          ./build_test_paymos_core

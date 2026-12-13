@@ -1,0 +1,461 @@
+# name: test/sql/paymos.test
+# description: Test Paymos DuckDB extension scalar functions, conformance vectors, NULL safety, and edge cases
+# group: [sql]
+
+# Before loading the extension, paymos functions are not in the catalog
+statement error
+SELECT paymos_is_supported_asset('USDT');
+----
+Catalog Error: Scalar Function with name paymos_is_supported_asset does not exist!
+
+# Ensure the paymos extension is loaded
+require paymos
+
+# =====================================================================
+# 1. Request Signing Conformance Vectors (X-Request-Timestamp + HMAC-SHA256)
+# =====================================================================
+
+# Vector 1: POST with JSON body
+query T
+SELECT paymos_sign_request(
+    'POST',
+    '/v1/invoices',
+    '',
+    '{"amount":"10.00"}',
+    1700000000,
+    'pk_test_key',
+    'sk_test_secret'
+);
+----
+HMAC-SHA256 pk_test_key:AS+pbf8GlSGee9Oh5XhpasBpXB488AGEoqjDMx+dwak=
+
+# Lowercase method normalizes to UPPERCASE identically
+query T
+SELECT paymos_sign_request(
+    'post',
+    '/v1/invoices',
+    '',
+    '{"amount":"10.00"}',
+    1700000000,
+    'pk_test_key',
+    'sk_test_secret'
+);
+----
+HMAC-SHA256 pk_test_key:AS+pbf8GlSGee9Oh5XhpasBpXB488AGEoqjDMx+dwak=
+
+# Vector 2: POST with empty body (body_hash is empty string '', never sha256(''))
+query T
+SELECT paymos_sign_request(
+    'POST',
+    '/v1/invoices/inv_74BPZFhr9qy9Uz2fbRkdJX/cancel',
+    '',
+    '',
+    1700000000,
+    'pk_test_key',
+    'sk_test_secret'
+);
+----
+HMAC-SHA256 pk_test_key:3vOr/bIyVDPQWapX33E1H5tdzAseP+orHIX0q/HNuR8=
+
+# Vector 3: GET with RFC 3986 query string including leading '?'
+query T
+SELECT paymos_sign_request(
+    'GET',
+    '/v1/invoices',
+    '?limit=50&project_id=prj%2Fa&status=paid&status=paid_over',
+    '',
+    1700000000,
+    'pk_test_key',
+    'sk_test_secret'
+);
+----
+HMAC-SHA256 pk_test_key:O8M5GGSzzJAgj5w1jDViIWS4njJvohvnZi7+twuG+e0=
+
+# NULL propagation on paymos_sign_request
+query T
+SELECT paymos_sign_request(NULL, '/v1/time', '', '', 1700000000, 'pk_test_key', 'sk_test_secret');
+----
+NULL
+
+query T
+SELECT paymos_sign_request('GET', '/v1/time', '', '', NULL, 'pk_test_key', 'sk_test_secret');
+----
+NULL
+
+# Validation errors (fallible scalar function throws InvalidInputException)
+statement error
+SELECT paymos_sign_request('GET', 'v1/time', '', '', 1700000000, 'pk_test_key', 'sk_test_secret');
+----
+Invalid Input Error
+
+statement error
+SELECT paymos_sign_request('GET', '/v1/time', '', '', -1, 'pk_test_key', 'sk_test_secret');
+----
+Invalid Input Error
+
+statement error
+SELECT paymos_sign_request('GET', '/v1/time', '', '', 1700000000, '', 'sk_test_secret');
+----
+Invalid Input Error
+
+statement error
+SELECT paymos_sign_request('GET', '/v1/time', '', '', 1700000000, 'pk_test_key', '');
+----
+Invalid Input Error
+
+statement error
+SELECT paymos_sign_request('GET', '/v1/time' || chr(10), '', '', 1700000000, 'pk_test_key', 'sk_test_secret');
+----
+Invalid Input Error
+
+# Non-empty query must begin with '?' and must not be bare '?'
+statement error
+SELECT paymos_sign_request('GET', '/v1/invoices', 'limit=50', '', 1700000000, 'pk_test_key', 'sk_test_secret');
+----
+Invalid Input Error
+
+statement error
+SELECT paymos_sign_request('GET', '/v1/invoices', '?', '', 1700000000, 'pk_test_key', 'sk_test_secret');
+----
+Invalid Input Error
+
+# TRY(...) converts InvalidInputException cleanly to NULL because the function is marked fallible
+query TTT
+SELECT
+    TRY(paymos_sign_request('GET', 'no-leading-slash', '', '', 1700000000, 'pk_test_key', 'sk_test_secret')),
+    TRY(paymos_sign_request('GET', '/v1/invoices', 'limit=50', '', 1700000000, 'pk_test_key', 'sk_test_secret')),
+    TRY(paymos_sign_request('GET', '/v1/invoices', '?', '', 1700000000, 'pk_test_key', 'sk_test_secret'));
+----
+NULL	NULL	NULL
+
+# =====================================================================
+# 2. Webhook Signature Verification (X-Webhook-Signature, 4-arg & 5-arg)
+# =====================================================================
+
+# Vector 4: Canonical multi-v1 secret rotation vector (5-arg explicit tolerance)
+query I
+SELECT paymos_verify_webhook(
+    '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}',
+    't=1700000000,v1=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b',
+    'whsec_test_secret',
+    1700000000,
+    300
+);
+----
+true
+
+# 4-arg overload defaults tolerance_seconds = 300
+query I
+SELECT paymos_verify_webhook(
+    '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}',
+    't=1700000000,v1=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b',
+    'whsec_test_secret',
+    1700000300
+);
+----
+true
+
+# 4-arg overload rejects 301s skew
+query I
+SELECT paymos_verify_webhook(
+    '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}',
+    't=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b',
+    'whsec_test_secret',
+    1700000301
+);
+----
+false
+
+# TON webhook vectors (raw and friendly addresses, v1 and v2)
+query I
+SELECT paymos_verify_webhook(
+    '{"event_id":"evt_invoice_raw","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","status":"paid","is_test":false,"payment":{"network":"TON","currency":"USDT","address":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e","contract_address":"0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe","expected":"10.50"}}}',
+    't=1700000000,v1=a4fa25190387f446a419bb30ab7e77845a420ca711044b55c4e2cc9cb0face4c',
+    'whsec_sdk_fixture',
+    1700000000,
+    300
+);
+----
+true
+
+query I
+SELECT paymos_verify_webhook(
+    '{"event_id":"evt_channel_deposit_v2","event_type":"payment_channel.deposit.confirmed","version":2,"occurred_at":1700000000,"data":{"id":"pcd_1","status":"confirmed","is_test":false,"network":"TON","currency":"USDT","gross":"10.50","contract_address":"EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs","source_address":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA","destination_address":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA"}}',
+    't=1700000000,v1=97136e2e98719857858cae4a2db9cdc3a4592b8fd45d0b064f81192ecc1d732f',
+    'whsec_sdk_fixture',
+    1700000000
+);
+----
+true
+
+# Adversarial webhook rejections (fail-closed -> false)
+query IIIIIIII
+SELECT
+    paymos_verify_webhook('{}', 't=1700000000,v1=8F62822925C2D12AF1B822EDCC1E9392CE064C20D003CBBC11F131485348005B', 'whsec_test_secret', 1700000000, 300),
+    paymos_verify_webhook('{}', 't=1700000000,t=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b', 'whsec_test_secret', 1700000000, 300),
+    paymos_verify_webhook('{}', 't=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b', '', 1700000000, 300),
+    paymos_verify_webhook('{}', 't=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b', 'whsec_test_secret', 1700000000, -1),
+    paymos_verify_webhook('{}', 't=1700000000, v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b', 'whsec_test_secret', 1700000000, 300),
+    paymos_verify_webhook('{}', 't=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b,foo=bar', 'whsec_test_secret', 1700000000, 300),
+    paymos_verify_webhook('{}', 't=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b', 'whsec_test_secret', CAST('-9223372036854775808' AS BIGINT), 300),
+    paymos_verify_webhook('{}', 't=9223372036854775808,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b', 'whsec_test_secret', CAST('9223372036854775807' AS BIGINT), 300);
+----
+false	false	false	false	false	false	false	false
+
+# NULL propagation on paymos_verify_webhook (4-arg & 5-arg)
+query II
+SELECT
+    paymos_verify_webhook(NULL, 't=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b', 'whsec_test_secret', 1700000000),
+    paymos_verify_webhook('{}', 't=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b', 'whsec_test_secret', 1700000000, NULL);
+----
+NULL	NULL
+
+# =====================================================================
+# 3. Hosted Checkout URL Builder
+# =====================================================================
+
+query T
+SELECT paymos_checkout_url('inv_74BPZFhr9qy9Uz2fbRkdJX');
+----
+https://checkout.paymos.io/invoice/inv_74BPZFhr9qy9Uz2fbRkdJX
+
+query T
+SELECT paymos_checkout_url(NULL);
+----
+NULL
+
+statement error
+SELECT paymos_checkout_url('../secret');
+----
+Invalid Input Error
+
+statement error
+SELECT paymos_checkout_url('inv_1?x=1');
+----
+Invalid Input Error
+
+statement error
+SELECT paymos_checkout_url(' inv_1');
+----
+Invalid Input Error
+
+query T
+SELECT TRY(paymos_checkout_url('inv/traversal'));
+----
+NULL
+
+# =====================================================================
+# 4. Supported Assets & Invoice Decimals (4 stablecoins=2, XAUT=6)
+# =====================================================================
+
+query TII
+SELECT label, paymos_is_supported_asset(asset), paymos_asset_decimals(asset)
+FROM (VALUES
+    ('USDT', 'USDT'),
+    ('USDC', 'USDC'),
+    ('USD1', 'USD1'),
+    ('DAI', 'DAI'),
+    ('XAUT', 'XAUT'),
+    ('usdt_lower', 'usdt'),
+    ('xaut_lower', 'xaut'),
+    ('BTC', 'BTC'),
+    ('ETH', 'ETH'),
+    ('leading_space', ' USDT'),
+    ('null_val', NULL)
+) AS t(label, asset);
+----
+USDT	true	2
+USDC	true	2
+USD1	true	2
+DAI	true	2
+XAUT	true	6
+usdt_lower	true	2
+xaut_lower	true	6
+BTC	false	NULL
+ETH	false	NULL
+leading_space	false	NULL
+null_val	NULL	NULL
+
+# =====================================================================
+# 5. Supported Deposit (13) vs Withdrawal (11) Networks
+# =====================================================================
+
+query TII
+SELECT label, paymos_is_supported_network(net), paymos_is_withdrawal_network(net)
+FROM (VALUES
+    ('TRC20', 'TRC20'),
+    ('ERC20', 'ERC20'),
+    ('BEP20', 'BEP20'),
+    ('POLYGON', 'POLYGON'),
+    ('ARBITRUM', 'ARBITRUM'),
+    ('OPTIMISM', 'OPTIMISM'),
+    ('BASE', 'BASE'),
+    ('TON', 'TON'),
+    ('AVAX', 'AVAX'),
+    ('SOL', 'SOL'),
+    ('NEAR', 'NEAR'),
+    ('SUI', 'SUI'),
+    ('PLASMA', 'PLASMA'),
+    ('near_lower', 'near'),
+    ('sui_lower', 'sui'),
+    ('BTC', 'BTC'),
+    ('trailing_space', 'TRC20 '),
+    ('null_val', NULL)
+) AS t(label, net);
+----
+TRC20	true	true
+ERC20	true	true
+BEP20	true	true
+POLYGON	true	true
+ARBITRUM	true	true
+OPTIMISM	true	true
+BASE	true	true
+TON	true	true
+AVAX	true	true
+SOL	true	true
+NEAR	true	false
+SUI	true	false
+PLASMA	true	true
+near_lower	true	false
+sui_lower	true	false
+BTC	false	false
+trailing_space	false	false
+null_val	NULL	NULL
+
+# =====================================================================
+# 6. Supported ISO 4217 Fiat Currencies (45 total: 4x0dp, 2x3dp, 39x2dp)
+# =====================================================================
+
+query II
+SELECT
+    COUNT(*) FILTER (WHERE paymos_fiat_decimals(code) IS NOT NULL) AS supported_count,
+    SUM(paymos_fiat_decimals(code)) AS total_decimals_sum
+FROM (VALUES
+    ('JPY'), ('KRW'), ('VND'), ('CLP'),
+    ('BHD'), ('KWD'),
+    ('USD'), ('EUR'), ('GBP'), ('CHF'), ('CAD'), ('AUD'), ('NZD'),
+    ('PLN'), ('CZK'), ('DKK'), ('SEK'), ('NOK'), ('HUF'),
+    ('RUB'), ('UAH'), ('GEL'),
+    ('CNY'), ('HKD'), ('INR'), ('IDR'), ('MYR'), ('PHP'), ('THB'), ('PKR'), ('SGD'),
+    ('BRL'), ('MXN'), ('ARS'),
+    ('TRY'), ('AED'), ('ILS'), ('NGN'), ('ZAR'),
+    ('BDT'), ('BMD'), ('LKR'), ('MMK'), ('SAR'), ('TWD'),
+    ('USDT'), ('OMR'), ('XYZ'), (' USD'), (NULL)
+) AS t(code);
+----
+45	84
+
+query IIIIII
+SELECT
+    paymos_fiat_decimals('JPY'),
+    paymos_fiat_decimals('KWD'),
+    paymos_fiat_decimals('usd'),
+    paymos_fiat_decimals('USDT'),
+    paymos_fiat_decimals('OMR'),
+    paymos_fiat_decimals(NULL);
+----
+0	3	2	NULL	NULL	NULL
+
+# =====================================================================
+# 7. Multi-Row Vectorized Execution (Flat, Mixed NULLs, Dictionary/Repeated)
+# =====================================================================
+
+# Multi-row table test for paymos_verify_webhook (4-arg & 5-arg, mixed valid/invalid/NULL)
+query III
+SELECT
+    id,
+    paymos_verify_webhook(payload, sig, secret, now_ts) AS valid_default,
+    paymos_verify_webhook(payload, sig, secret, now_ts, tol) AS valid_explicit
+FROM (VALUES
+    (1,
+     '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}',
+     't=1700000000,v1=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b',
+     'whsec_test_secret', 1700000000::BIGINT, 300::BIGINT),
+    (2,
+     '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}',
+     't=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b',
+     'whsec_test_secret', 1700000050::BIGINT, 10::BIGINT),
+    (3,
+     '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}',
+     't=1700000000,v1=0000000000000000000000000000000000000000000000000000000000000000',
+     'whsec_test_secret', 1700000000::BIGINT, 300::BIGINT),
+    (4, NULL, 't=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b', 'whsec_test_secret', 1700000000::BIGINT, 300::BIGINT),
+    (5, '{}', 't=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b', 'whsec_test_secret', 1700000000::BIGINT, NULL)
+) AS t(id, payload, sig, secret, now_ts, tol)
+ORDER BY id;
+----
+1	true	true
+2	true	false
+3	false	false
+4	NULL	NULL
+5	false	NULL
+
+# Multi-row table test for paymos_sign_request (flat + mixed NULL + TRY on invalid row)
+query IT
+SELECT
+    id,
+    TRY(paymos_sign_request(method, path, query, body, ts, api_key, api_secret)) AS auth_header
+FROM (VALUES
+    (1, 'POST', '/v1/invoices', '', '{"amount":"10.00"}', 1700000000::BIGINT, 'pk_test_key', 'sk_test_secret'),
+    (2, 'POST', '/v1/invoices/inv_74BPZFhr9qy9Uz2fbRkdJX/cancel', '', '', 1700000000::BIGINT, 'pk_test_key', 'sk_test_secret'),
+    (3, 'GET', '/v1/invoices', '?limit=50&project_id=prj%2Fa&status=paid&status=paid_over', '', 1700000000::BIGINT, 'pk_test_key', 'sk_test_secret'),
+    (4, 'GET', '/v1/invoices', 'limit=50', '', 1700000000::BIGINT, 'pk_test_key', 'sk_test_secret'),
+    (5, NULL, '/v1/time', '', '', 1700000000::BIGINT, 'pk_test_key', 'sk_test_secret')
+) AS t(id, method, path, query, body, ts, api_key, api_secret)
+ORDER BY id;
+----
+1	HMAC-SHA256 pk_test_key:AS+pbf8GlSGee9Oh5XhpasBpXB488AGEoqjDMx+dwak=
+2	HMAC-SHA256 pk_test_key:3vOr/bIyVDPQWapX33E1H5tdzAseP+orHIX0q/HNuR8=
+3	HMAC-SHA256 pk_test_key:O8M5GGSzzJAgj5w1jDViIWS4njJvohvnZi7+twuG+e0=
+4	NULL
+5	NULL
+
+# Multi-row & filtered/dictionary-vector test for paymos_checkout_url and paymos_verify_webhook
+statement ok
+CREATE TEMP TABLE paymos_vec_test AS
+SELECT
+    i,
+    CASE i % 3
+        WHEN 0 THEN 'inv_74BPZFhr9qy9Uz2fbRkdJX'
+        WHEN 1 THEN 'inv_alpha-2'
+        ELSE NULL
+    END AS invoice_id,
+    CASE i % 2
+        WHEN 0 THEN '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}'
+        ELSE '{"tampered":true}'
+    END AS payload
+FROM range(12) AS r(i);
+
+query III
+SELECT
+    COUNT(*) FILTER (WHERE paymos_checkout_url(invoice_id) = 'https://checkout.paymos.io/invoice/inv_74BPZFhr9qy9Uz2fbRkdJX') AS first_id_hits,
+    COUNT(*) FILTER (WHERE paymos_checkout_url(invoice_id) IS NULL) AS null_hits,
+    COUNT(*) FILTER (WHERE paymos_verify_webhook(
+        payload,
+        't=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b',
+        'whsec_test_secret',
+        1700000000
+    )) AS valid_webhooks
+FROM paymos_vec_test
+WHERE i >= 0;
+----
+4	4	6
+
+# Filtered selection/dictionary vector pass over the same table
+query III
+SELECT
+    COUNT(*) FILTER (WHERE paymos_checkout_url(invoice_id) = 'https://checkout.paymos.io/invoice/inv_74BPZFhr9qy9Uz2fbRkdJX') AS first_id_hits,
+    COUNT(*) FILTER (WHERE paymos_checkout_url(invoice_id) IS NULL) AS null_hits,
+    COUNT(*) FILTER (WHERE paymos_verify_webhook(
+        payload,
+        't=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b',
+        'whsec_test_secret',
+        1700000000
+    )) AS valid_webhooks
+FROM paymos_vec_test
+WHERE i % 2 = 0;
+----
+2	2	6
+
+statement ok
+DROP TABLE paymos_vec_test;
